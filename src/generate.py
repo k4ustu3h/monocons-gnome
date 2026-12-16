@@ -18,10 +18,47 @@ SQUIRCLE_PATH = "M176 102c0 22.358 0 33.538-3.511 42.406a50 50 0 0 1-28.083 28.0
 
 CANVAS_SIZE = 192
 INNER_SIZE = 118
-INNER_OFFSET = (CANVAS_SIZE - INNER_SIZE) / 2
 
 COLORS_CSS = os.path.expanduser("~/.config/gtk-4.0/colors.css")
 GTK_CSS = os.path.expanduser("~/.config/gtk-4.0/gtk.css")
+
+XLINK_NS = "{http://www.w3.org/1999/xlink}"
+
+ALLOWED_TAGS = {
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "g",
+    "defs",
+    "use",
+    "symbol",
+    "mask",
+    "clipPath",
+    "style",
+    "linearGradient",
+    "radialGradient",
+}
+
+INHERITABLE_ATTRS = (
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-opacity",
+    "clip-rule",
+    "color",
+    "style",
+)
 
 
 def get_primary_color():
@@ -59,33 +96,120 @@ def strip_namespace(root):
         if "}" in elem.tag:
             elem.tag = elem.tag.split("}", 1)[1]
 
+        for attr in list(elem.attrib.keys()):
+            if attr.startswith(XLINK_NS):
+                elem.attrib["xlink:" + attr[len(XLINK_NS) :]] = elem.attrib.pop(attr)
+            elif attr.startswith("{"):
+                # Drop editor-specific namespaced attributes (e.g., inkscape:*, sodipodi:*)
+                elem.attrib.pop(attr)
 
-def extract_svg_data(svg_path):
+
+def recolor_value(val, fg):
+    v = val.strip().lower()
+    if v in ("none", "transparent", "inherit") or v.startswith("url("):
+        return val
+    return fg
+
+
+def recolor_css(css_text, fg):
+    def repl(match):
+        prop, val = match.group(1), match.group(2)
+        return f"{prop}: {recolor_value(val, fg)}"
+
+    return re.sub(r"(?i)\b(fill|stroke|stop-color)\s*:\s*([^;}\n]+)", repl, css_text)
+
+
+def recolor_element(elem, fg):
+    for attr in ("fill", "stroke"):
+        if attr in elem.attrib:
+            elem.attrib[attr] = recolor_value(elem.attrib[attr], fg)
+
+    if "style" in elem.attrib:
+        parts = []
+        for prop in elem.attrib["style"].split(";"):
+            prop = prop.strip()
+            if not prop or ":" not in prop:
+                continue
+            k, v = prop.split(":", 1)
+            if k.strip().lower() in ("fill", "stroke", "stop-color"):
+                v = recolor_value(v, fg)
+            parts.append(f"{k.strip()}:{v.strip()}")
+        elem.attrib["style"] = ";".join(parts)
+
+    if elem.tag == "style" and elem.text:
+        elem.text = recolor_css(elem.text, fg)
+
+    if elem.tag == "stop":
+        if "stop-color" in elem.attrib:
+            elem.attrib["stop-color"] = recolor_value(elem.attrib["stop-color"], fg)
+        elif "stop-color" not in elem.attrib.get("style", "").lower():
+            elem.attrib["stop-color"] = fg
+
+
+def recolor_tree(elem, fg):
+    # Leave <mask> contents untouched since luminance (white/black) controls visibility
+    if elem.tag == "mask":
+        return
+    recolor_element(elem, fg)
+    for child in elem:
+        recolor_tree(child, fg)
+
+
+def parse_dimension(val, default=192.0):
+    if not val:
+        return default
+    match = re.match(r"\s*([0-9.]+)", val)
+    return float(match.group(1)) if match else default
+
+
+def parse_viewbox(root):
+    viewbox = root.attrib.get("viewBox")
+    if viewbox:
+        parts = list(map(float, viewbox.replace(",", " ").split()))
+        if len(parts) == 4:
+            return parts[0], parts[1], parts[2], parts[3]
+
+    w = parse_dimension(root.attrib.get("width"), 192.0)
+    h = parse_dimension(root.attrib.get("height"), 192.0)
+    return 0.0, 0.0, w, h
+
+
+def extract_svg_data(svg_path, fg):
     tree = ET.parse(svg_path)
     root = tree.getroot()
     strip_namespace(root)
 
-    viewbox = root.attrib.get("viewBox", "0 0 192 192")
-    _, _, width, height = map(float, viewbox.replace(",", " ").split())
+    min_x, min_y, width, height = parse_viewbox(root)
 
-    for elem in root.iter():
-        elem.attrib.pop("fill", None)
-        elem.attrib.pop("stroke", None)
+    # Preserve inheritable attributes from root <svg> (e.g., fill="none" stroke="#000")
+    recolor_element(root, fg)
+    root_attrs = {a: root.attrib[a] for a in INHERITABLE_ATTRS if a in root.attrib}
+    root_attrs.setdefault("fill", fg)
 
-    elements = []
     for child in root:
-        if child.tag in {"path", "rect", "circle", "polygon", "g", "defs"}:
-            elements.append(ET.tostring(child, encoding="unicode"))
+        recolor_tree(child, fg)
 
-    return "\n".join(elements), width, height
+    elements = [
+        ET.tostring(child, encoding="unicode")
+        for child in root
+        if child.tag in ALLOWED_TAGS
+    ]
+
+    return "\n".join(elements), min_x, min_y, width, height, root_attrs
 
 
-def build_icon(path_data, fg, bg, orig_w, orig_h):
+def build_icon(path_data, bg, min_x, min_y, orig_w, orig_h, root_attrs):
     scale = INNER_SIZE / max(orig_w, orig_h)
+    offset_x = (CANVAS_SIZE - orig_w * scale) / 2 - min_x * scale
+    offset_y = (CANVAS_SIZE - orig_h * scale) / 2 - min_y * scale
 
-    return f"""<svg viewBox="0 0 {CANVAS_SIZE} {CANVAS_SIZE}" xmlns="http://www.w3.org/2000/svg">
+    g_attrs = " ".join(
+        f'{k}="{v.replace(chr(34), "&quot;")}"' for k, v in root_attrs.items()
+    )
+
+    return f"""<svg viewBox="0 0 {CANVAS_SIZE} {CANVAS_SIZE}" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
   <path fill="{bg}" d="{SQUIRCLE_PATH}"/>
-  <g fill="{fg}" transform="translate({INNER_OFFSET},{INNER_OFFSET}) scale({scale})">
+  <g {g_attrs} transform="translate({offset_x},{offset_y}) scale({scale})">
     {path_data}
   </g>
 </svg>
@@ -104,7 +228,9 @@ def generate_theme():
         icon_map = json.load(f)
 
     # DEVELOPER WARNING: Check if there are SVGs in base/ not listed in the JSON map
-    base_svgs = {f.replace(".svg", "") for f in os.listdir(BASE_DIR) if f.endswith(".svg")}
+    base_svgs = {
+        f.replace(".svg", "") for f in os.listdir(BASE_DIR) if f.endswith(".svg")
+    }
     mapped_svgs = set(icon_map.keys())
     unmapped = base_svgs - mapped_svgs
 
@@ -124,13 +250,15 @@ def generate_theme():
         dst_path = os.path.join(OUTPUT_DIR, master_file)
 
         if not os.path.exists(src_path):
-            print(f"Warning: '{master_file}' is in icon_map but missing from base directory.")
+            print(
+                f"Warning: '{master_file}' is in icon_map but missing from base directory."
+            )
             continue
 
         # 1. Generate master SVG
-        paths, w, h = extract_svg_data(src_path)
+        paths, min_x, min_y, w, h, root_attrs = extract_svg_data(src_path, fg)
         with open(dst_path, "w") as f:
-            f.write(build_icon(paths, fg, bg, w, h))
+            f.write(build_icon(paths, bg, min_x, min_y, w, h, root_attrs))
         print(f"generated {master_file}")
 
         # 2. Create symlinks for aliases

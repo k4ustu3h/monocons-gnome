@@ -80,6 +80,7 @@
 	"libreoffice-startcenter": [],
 	"libreoffice-writer": [],
 	"localsend": [],
+	"metrolist": [],
 	"nautilus": [
 		"org.gnome.Files",
 		"org.gnome.Nautilus",
@@ -96,6 +97,7 @@
 	"pixelflasher": [],
 	"preferences-desktop": [],
 	"preferences-desktop-theme": [],
+	"qbittorrent": [],
 	"qv4l2": ["org.qv4l2.Qv4l2", "qvidcap"],
 	"rog-control-center": [],
 	"scrcpy": [],
